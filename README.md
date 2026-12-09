@@ -105,7 +105,8 @@ Press ⌘/ in the app for this list and the Finder setup notes.
 | ⌘O / ⇧⌘O | Open file / add folder workspace |
 | ⌘P | Quick Open (⌘↵ new tab, ⌥↵ other pane) |
 | ⌘T / ⌘W / ⇧⌘T | New tab / close pane or tab / reopen closed |
-| ⌃Tab, ⇧⌘] / ⇧⌘[ | Next / previous tab |
+| ⌃Tab / ⌃⇧Tab | Recent tabs: hold ⌃, tap Tab, release to open |
+| ⇧⌘] / ⇧⌘[ | Next / previous tab |
 | ⌘\\ | Split side by side / separate into tabs |
 | ⌥⌘← / ⌥⌘→ | Focus left / right pane |
 | ⌃1 … ⌃9, ⌃⌘] / ⌃⌘[ | Switch workspace (in sidebar order) |
@@ -124,6 +125,8 @@ Press ⌘/ in the app for this list and the Finder setup notes.
 | ⌘R | Reload |
 | ⌃⌘F | Full screen |
 | ⇧⌘W / ⌘Q | Close window / quit |
+
+Hold ⌃ and tap Tab to move through recent tabs, like switching applications; release ⌃ to open the highlighted one, and ⌃⇧Tab to move back. ⇧⌘] and ⇧⌘[ still jump to the next and previous tab in the strip.
 
 Drag a tab, or a file from the sidebar, to the left or right edge of the page to read it beside the current one, and drag a pane header back to the tab bar to separate them. A tab holds at most two panes. Tabs belong to the window, not to a folder, so files from different workspaces can sit side by side; each tab names its folder once they're mixed.
 

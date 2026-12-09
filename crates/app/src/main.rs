@@ -11,6 +11,7 @@ mod pet;
 mod preferences;
 mod reader;
 mod sidebar;
+mod switcher;
 mod tabs;
 mod updates;
 mod workspace;
@@ -18,7 +19,24 @@ mod workspace;
 use actions::*;
 use gpui_kit::{base::Root, component::TitleBar, *};
 use reader::Reader;
-use std::{borrow::Cow, path::PathBuf};
+use std::{
+    borrow::Cow,
+    path::PathBuf,
+    sync::{
+        Mutex, OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
+};
+
+/// Paths that arrived while the first window was still opening. `None` is a
+/// plain reopen. The window opens on a later turn now, so a second request
+/// in that gap has to wait for it instead of creating another window.
+fn pending_opens() -> &'static Mutex<Vec<Option<PathBuf>>> {
+    static PENDING: OnceLock<Mutex<Vec<Option<PathBuf>>>> = OnceLock::new();
+    PENDING.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+static OPENING: AtomicBool = AtomicBool::new(false);
 
 // Lucide icons beyond GPUI Kit's default component set, embedded one by one.
 gpui_kit::assets::icon_assets!(
@@ -61,8 +79,14 @@ fn open(path: Option<PathBuf>, cx: &mut App) {
     {
         return;
     }
+    if OPENING.swap(true, Ordering::SeqCst) {
+        if let Ok(mut pending) = pending_opens().lock() {
+            pending.push(path);
+        }
+        return;
+    }
     let options = WindowOptions {
-        window_bounds: Some(WindowBounds::centered(size(px(1120.), px(820.)), cx)),
+        window_bounds: Some(WindowBounds::centered(None, size(px(1120.), px(820.)), cx)),
         window_min_size: Some(size(px(680.), px(460.))),
         titlebar: Some(TitlebarOptions {
             title: Some("Markdown Viewer".into()),
@@ -72,14 +96,37 @@ fn open(path: Option<PathBuf>, cx: &mut App) {
         focus: std::env::var_os("MARKDOWN_VIEWER_SCREENSHOT").is_none(),
         ..TitleBar::window_options()
     };
-    match gpui_kit::open_window(options, cx, |window, cx| {
+    // The window is ready on a later turn. Dropping this task would cancel it.
+    let opening = gpui_kit::open_window(options, cx, move |window, cx| {
         cx.new(|cx| Reader::new(path, window, cx))
-    }) {
-        Ok((handle, view)) => {
-            cx.set_global(MainWindow(handle.downcast::<Root>(), Some(view)));
+    });
+    cx.spawn(async move |cx| {
+        let opened = opening.await;
+        OPENING.store(false, Ordering::SeqCst);
+        let pending = pending_opens()
+            .lock()
+            .map(|mut pending| std::mem::take(&mut *pending))
+            .unwrap_or_default();
+        match opened {
+            Ok((handle, view)) => {
+                cx.update(|cx| {
+                    let handle = handle.downcast::<Root>();
+                    cx.set_global(MainWindow(handle, Some(view.clone())));
+                    let Some(handle) = cx.global::<MainWindow>().0 else {
+                        return;
+                    };
+                    let _ = handle.update(cx, |_, window, cx| {
+                        window.activate_window();
+                        for path in pending.into_iter().flatten() {
+                            view.update(cx, |v, cx| v.open_path(path, window, cx));
+                        }
+                    });
+                });
+            }
+            Err(e) => log::error!("Could not open viewer: {e:#}"),
         }
-        Err(e) => log::error!("Could not open viewer: {e:#}"),
-    }
+    })
+    .detach();
 }
 
 fn main() {
@@ -124,14 +171,27 @@ fn screenshot(cx: &mut App) {
     let Ok(out) = std::env::var("MARKDOWN_VIEWER_SCREENSHOT") else {
         return;
     };
-    let Some((window, view)) = cx
-        .global::<MainWindow>()
-        .0
-        .zip(cx.global::<MainWindow>().1.clone())
-    else {
-        return;
-    };
     cx.spawn(async move |cx| {
+        // The window itself opens on a later turn.
+        let mut window = None;
+        let mut view = None;
+        for _ in 0..100 {
+            if let Some((handle, reader)) = cx.update(|cx| {
+                let main = cx.global::<MainWindow>();
+                main.0.zip(main.1.clone())
+            }) {
+                window = Some(handle);
+                view = Some(reader);
+                break;
+            }
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(50))
+                .await;
+        }
+        let (Some(window), Some(view)) = (window, view) else {
+            eprintln!("Screenshot failed: window did not open");
+            std::process::exit(1);
+        };
         // Wait for background file loading and TextView parsing, then apply the
         // requested UI state and explicitly repaint before capturing real pixels.
         for _ in 0..100 {
@@ -143,6 +203,12 @@ fn screenshot(cx: &mut App) {
                 break;
             }
         }
+        // One frame first, so a scroll action has block heights to move
+        // through. Applying it before the list has laid out is a no-op.
+        let _ = cx.update_window(window.into(), |_, window, cx| {
+            window.refresh();
+            window.draw(cx).clear(cx);
+        });
         let _ = window.update(cx, |_, window, cx| {
             view.update(cx, |v, cx| {
                 v.debug_actions(
