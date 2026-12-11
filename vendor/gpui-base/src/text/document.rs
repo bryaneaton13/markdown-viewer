@@ -1,22 +1,84 @@
 use gpui::{
-    App, IntoElement, ListState, ParentElement as _, SharedString, Styled as _, Window, div,
+    App, IntoElement, ListState, ParentElement as _, SharedString, Styled as _, Window, div, px,
 };
 
 use std::{
+    collections::HashMap,
     ops::{Range, RangeInclusive},
     sync::Arc,
 };
 
 use crate::text::{
     SelectionFormat,
-    node::{BlockNode, NodeContext, SelectionStyles, SourceRangeSelection},
+    node::{
+        BlockNode, NodeContext, SelectionStyles, SourceRangeSelection, Span, estimated_block_height,
+    },
 };
+
+/// Past this many blocks, laying every one out on the first frame (what
+/// `ListState::measure_all` does) costs more than it is worth. Blocks near
+/// the viewport are measured for real; the rest keep [`lazy_live_range`]'s
+/// height estimate so the scrollbar still spans the document.
+const LAZY_BLOCK_THRESHOLD: usize = 40;
+/// Real layout this far beyond the viewport, so a short estimate cannot
+/// leave a blank where a block is actually on screen. The list's own
+/// overdraw is 1000px and only reuses a stored height, so this margin has
+/// to cover the visible area when estimates run taller than the real blocks.
+const LAZY_MARGIN_PX: f32 = 1_600.;
+/// Always lay out this many blocks around the anchor, even when the pixel
+/// window is narrow because the estimates are tall.
+const LAZY_BLOCKS_BEFORE: usize = 48;
+const LAZY_BLOCKS_AFTER: usize = 160;
+
+/// The blocks worth laying out for real around `anchor`.
+///
+/// `estimates[i]` is block `i`'s height. `offset` is how far into the anchor
+/// block the viewport starts, and `viewport` is the visible height.
+pub(crate) fn lazy_live_range(
+    estimates: &[f32],
+    anchor: usize,
+    offset: f32,
+    viewport: f32,
+    margin: f32,
+) -> Range<usize> {
+    let n = estimates.len();
+    if n == 0 {
+        return 0..0;
+    }
+    let anchor = anchor.min(n - 1);
+    let mut prefix = Vec::with_capacity(n + 1);
+    prefix.push(0.);
+    let mut y = 0.;
+    for height in estimates {
+        y += height.max(0.);
+        prefix.push(y);
+    }
+    let top = prefix[anchor] + offset.max(0.);
+    let start_y = (top - margin).max(0.);
+    let end_y = top + viewport.max(0.) + margin;
+    let mut start = prefix.partition_point(|at| *at <= start_y).saturating_sub(1);
+    let mut end = prefix.partition_point(|at| *at < end_y).clamp(start + 1, n);
+    start = start.min(anchor.saturating_sub(LAZY_BLOCKS_BEFORE));
+    end = end.max((anchor + LAZY_BLOCKS_AFTER).min(n));
+    // `min` above can pull `start` past `end` when the anchor is the last block.
+    if start >= end {
+        start = end.saturating_sub(1);
+    }
+    start..end
+}
 
 /// The parsed document AST.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub(crate) struct ParsedDocument {
     pub(crate) source: SharedString,
     pub(crate) blocks: Arc<Vec<BlockNode>>,
+    /// Where the target of each footnote link was written in the source, by
+    /// the fragment the link names (`fn-1`, `fnref-1`, `fnref-1-2`).
+    ///
+    /// `None` when the source defines no footnote. A Markdown source that
+    /// defines one is numbered and paired as a whole, so text appended to it
+    /// is parsed together with the rest rather than from the last block.
+    pub(crate) footnotes: Option<Arc<HashMap<SharedString, Span>>>,
 }
 
 #[derive(Default, Clone, Copy)]
@@ -78,6 +140,20 @@ impl NodeRenderOptions {
 }
 
 impl ParsedDocument {
+    /// Whether text appended to this document has to be parsed together
+    /// with all of it rather than from its last block: its footnotes are
+    /// paired with their references and numbered across the whole source.
+    pub(crate) fn parses_whole(&self) -> bool {
+        self.footnotes.is_some()
+    }
+
+    /// The source a footnote link's target was drawn from, for a link to
+    /// `#fragment`.
+    pub(crate) fn footnote_target(&self, url: &str) -> Option<Range<usize>> {
+        let span = self.footnotes.as_ref()?.get(url.strip_prefix('#')?)?;
+        Some(span.start..span.end)
+    }
+
     pub(super) fn text(&self) -> String {
         let mut text = String::new();
         for block in self.blocks.iter() {
@@ -274,26 +350,62 @@ impl ParsedDocument {
             list_state.reset(blocks.len());
         }
 
+        // A long document would otherwise lay out every block on this frame,
+        // including the ones a screen or two away. Estimates keep the
+        // scrollbar honest; the blocks in `live` are the ones actually drawn.
+        let lazy = blocks.len() >= LAZY_BLOCK_THRESHOLD;
+        let (estimates, live) = if lazy {
+            let scale = f32::from(window.rem_size()) / 16.;
+            let mut estimates: Vec<f32> = blocks
+                .iter()
+                .map(|block| (estimated_block_height(block) * scale).max(0.))
+                .collect();
+            if let Some(last) = estimates.last_mut() {
+                // The trailing gap after the document, matched below.
+                *last += 2.5 * f32::from(window.rem_size());
+            }
+            let scroll = list_state.logical_scroll_top();
+            let viewport = f32::from(list_state.viewport_bounds().size.height);
+            let viewport = if viewport > 1. { viewport } else { 900. };
+            let live = lazy_live_range(
+                &estimates,
+                scroll.item_ix,
+                f32::from(scroll.offset_in_item),
+                viewport,
+                LAZY_MARGIN_PX,
+            );
+            (estimates, live)
+        } else {
+            (Vec::new(), 0..blocks.len())
+        };
+
         div().size_full().child(
             gpui::list(list_state, {
                 let node_cx = node_cx.clone();
                 let blocks = blocks.clone();
                 move |ix, window, cx| {
+                    if lazy && !live.contains(&ix) {
+                        return div()
+                            .w_full()
+                            .h(px(estimates[ix]))
+                            .into_any_element();
+                    }
                     let is_last = ix + 1 == blocks.len();
                     let (is_first, prev) = flow_position(&blocks, ix);
                     let block = blocks[ix].render_block(
-                            NodeRenderOptions {
-                                ix,
-                                is_last,
-                                is_first,
-                                prev,
-                                ..options
-                            },
-                            &node_cx,
-                            window,
-                            cx,
-                        );
-                    // Include trailing space in the list's measured content.
+                        NodeRenderOptions {
+                            ix,
+                            is_last,
+                            is_first,
+                            prev,
+                            ..options
+                        },
+                        &node_cx,
+                        window,
+                        cx,
+                    );
+                    // Include trailing space in the list's measured content,
+                    // so the last line can scroll up off the bottom of the page.
                     if is_last {
                         div().pb(gpui::rems(2.5)).child(block).into_any_element()
                     } else {
@@ -338,5 +450,26 @@ mod tests {
                 (false, PrevBlock::Rule),
             ]
         );
+    }
+
+    #[test]
+    fn a_long_document_lays_out_a_window_around_the_anchor() {
+        let estimates = vec![40.; 400];
+        let live = super::lazy_live_range(&estimates, 200, 0., 800., super::LAZY_MARGIN_PX);
+        assert!(live.contains(&200));
+        assert!(live.start > 0, "blocks above the window stay estimated");
+        assert!(live.end < estimates.len(), "blocks below the window stay estimated");
+        // The forced index window still covers a tall viewport of short blocks.
+        assert!(live.end - live.start >= super::LAZY_BLOCKS_BEFORE + 1);
+    }
+
+    #[test]
+    fn the_live_window_reaches_both_ends() {
+        let estimates = vec![30.; 80];
+        let top = super::lazy_live_range(&estimates, 0, 0., 600., super::LAZY_MARGIN_PX);
+        assert_eq!(top.start, 0);
+        let bottom = super::lazy_live_range(&estimates, 79, 0., 600., super::LAZY_MARGIN_PX);
+        assert_eq!(bottom.end, estimates.len());
+        assert!(bottom.start < 79);
     }
 }

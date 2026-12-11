@@ -14,6 +14,7 @@ use crate::{
     pet::Nib,
     preferences::{Preferences, SavedPane, SavedTab, SavedWorkspace},
     sidebar::{self, Item, Sort},
+    switcher::Switcher,
     tabs::{Tab, TabSet},
     updates,
     workspace::{Workspace, home_for, name_of, now_millis},
@@ -218,6 +219,10 @@ pub struct Reader {
     /// focused document lives in, or the one last switched to.
     active: usize,
     tabs: TabSet<Entity<DocPane>>,
+    /// Tab ids, most recently focused first. ⌃Tab walks this list.
+    recent: Vec<u64>,
+    /// Set while Control is held during ⌃Tab. Releasing Control opens it.
+    switcher: Option<Switcher>,
     /// The focused document `active` last followed, so a pane finishing a
     /// load doesn't undo switching workspaces.
     followed: Option<PathBuf>,
@@ -285,6 +290,8 @@ impl Reader {
             workspaces: Vec::new(),
             active: 0,
             tabs,
+            recent: Vec::new(),
+            switcher: None,
             followed: None,
             picker: None,
             search: Search::default(),
@@ -349,6 +356,7 @@ impl Reader {
         if let Some(path) = path {
             this.open_path(path, window, cx);
         }
+        this.seed_recent();
         this
     }
 
@@ -1044,9 +1052,90 @@ impl Reader {
     /// After tabs, panes or their documents change: the active workspace
     /// follows the focused document.
     fn after_tab_change(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.note_recent();
         self.refresh_loose(cx);
         self.sync_active(cx);
         self.settle(window, cx);
+    }
+
+    /// Most recent first, then backward around the strip, so the first ⌃Tab
+    /// lands on the previous tab before real use builds a history.
+    fn seed_recent(&mut self) {
+        let n = self.tabs.len();
+        if n == 0 {
+            self.recent.clear();
+            return;
+        }
+        let start = self.tabs.active;
+        self.recent = (0..n)
+            .map(|step| self.tabs.tabs[(start + n - step) % n].id)
+            .collect();
+    }
+
+    fn note_recent(&mut self) {
+        if self.switcher.is_some() {
+            return;
+        }
+        let alive: HashSet<u64> = self.tabs.tabs.iter().map(|tab| tab.id).collect();
+        self.recent.retain(|id| alive.contains(id));
+        let id = self.tabs.active().id;
+        self.recent.retain(|existing| *existing != id);
+        self.recent.insert(0, id);
+    }
+
+    fn switcher_order(&self) -> Vec<u64> {
+        let alive: Vec<u64> = self.tabs.tabs.iter().map(|tab| tab.id).collect();
+        let mut order: Vec<u64> = self
+            .recent
+            .iter()
+            .copied()
+            .filter(|id| alive.contains(id))
+            .collect();
+        for id in alive {
+            if !order.contains(&id) {
+                order.push(id);
+            }
+        }
+        order
+    }
+
+    /// ⌃Tab / ⌃⇧Tab. The first press opens the switcher and steps once, so
+    /// one tap highlights the previous tab. Further taps move while Control
+    /// is held. The document stays put until Control is released.
+    fn cycle_switcher(&mut self, delta: isize, cx: &mut Context<Self>) {
+        if self.tabs.len() < 2 {
+            return;
+        }
+        if self.switcher.is_none() {
+            self.switcher = Some(Switcher::open(self.switcher_order()));
+        }
+        if let Some(switcher) = self.switcher.as_mut() {
+            switcher.move_by(delta);
+        }
+        cx.notify();
+    }
+
+    fn commit_switcher(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(switcher) = self.switcher.take() else {
+            return;
+        };
+        let Some(id) = switcher.selected_id() else {
+            cx.notify();
+            return;
+        };
+        if let Some(ix) = self.tabs.tabs.iter().position(|tab| tab.id == id) {
+            self.activate_tab(ix, window, cx);
+        }
+        cx.notify();
+    }
+
+    fn cancel_switcher(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.switcher.take().is_some() {
+            cx.notify();
+            true
+        } else {
+            false
+        }
     }
 
     /// Keep keyboard focus inside the visible content, so window actions
@@ -1499,6 +1588,10 @@ impl Reader {
     }
 
     fn close_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.cancel_switcher(cx) {
+            self.focus_reader(window, cx);
+            return;
+        }
         if self.picker.take().is_none() {
             self.with_pane(cx, |p, cx| p.dismiss(cx));
         }
@@ -3899,10 +3992,148 @@ impl Reader {
                     let pane = self.focused_pane();
                     pane.update(cx, |p, cx| p.set_find_query(arg, window, cx));
                 }
+                "switcher" if self.tabs.len() > 1 => {
+                    let mut switcher = Switcher::open(self.switcher_order());
+                    switcher.move_by(1);
+                    self.switcher = Some(switcher);
+                }
                 _ => {}
             }
         }
         cx.notify();
+    }
+
+    /// The ⌃Tab strip: recent tabs in a row, the highlighted one waiting for
+    /// Control to be released. Clicking one opens it immediately.
+    fn switcher_layer(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let hints = self.hints(cx);
+        let selected = self.switcher.as_ref().map(|s| s.selected()).unwrap_or(0);
+        let order = self
+            .switcher
+            .as_ref()
+            .map(|s| s.order().to_vec())
+            .unwrap_or_default();
+        let mut row = div()
+            .id("switcher-row")
+            .flex()
+            .items_end()
+            .gap_2()
+            .max_w(px(920.))
+            .overflow_x_scroll();
+        for (ix, id) in order.into_iter().enumerate() {
+            let Some(tab) = self.tabs.tabs.iter().find(|tab| tab.id == id) else {
+                continue;
+            };
+            let chosen = ix == selected;
+            let (title, hint) = Self::pane_label(tab.focused(), &hints, cx);
+            let folder = tab.focused().read(cx).path.as_ref().and_then(|path| {
+                path.parent()
+                    .and_then(|parent| parent.file_name())
+                    .map(|name| name.to_string_lossy().into_owned())
+            });
+            let subtitle = hint.or(folder);
+            let preview = tab.preview;
+            let border = if chosen { theme.primary } else { theme.border };
+            let fill = if chosen {
+                theme.primary.opacity(0.16)
+            } else {
+                theme.background
+            };
+            row = row.child(
+                div()
+                    .id(("switcher-card", ix as u64))
+                    .w(px(if chosen { 152. } else { 128. }))
+                    .px_2()
+                    .py(px(if chosen { 14. } else { 10. }))
+                    .rounded_lg()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap_1()
+                    .border_1()
+                    .border_color(border)
+                    .bg(fill)
+                    .cursor_pointer()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |v, _: &MouseDownEvent, w, cx| {
+                            cx.stop_propagation();
+                            if let Some(switcher) = v.switcher.as_mut() {
+                                let delta = ix as isize - switcher.selected() as isize;
+                                switcher.move_by(delta);
+                            }
+                            v.commit_switcher(w, cx);
+                        }),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(if chosen { 28. } else { 22. }))
+                            .text_color(if chosen {
+                                theme.primary
+                            } else {
+                                theme.muted_foreground
+                            })
+                            .child(Icon::new(IconName::FileText)),
+                    )
+                    .child(
+                        div()
+                            .max_w(px(136.))
+                            .truncate()
+                            .text_sm()
+                            .when(preview, |this| this.italic())
+                            .child(title),
+                    )
+                    .when_some(subtitle, |card, subtitle| {
+                        card.child(
+                            div()
+                                .max_w(px(136.))
+                                .truncate()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child(subtitle),
+                        )
+                    }),
+            );
+        }
+        div()
+            .id("tab-switcher")
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(theme.foreground.opacity(0.18))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|v, _: &MouseDownEvent, _, cx| {
+                    v.cancel_switcher(cx);
+                }),
+            )
+            .child(
+                div()
+                    .on_mouse_down(MouseButton::Left, |_: &MouseDownEvent, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .px(px(18.))
+                    .py(px(16.))
+                    .rounded_xl()
+                    .bg(theme.popover)
+                    .border_1()
+                    .border_color(theme.border)
+                    .shadow_lg()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap_3()
+                    .child(row)
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child("Release ⌃ to open  ·  ⌃⇧Tab moves back"),
+                    ),
+            )
     }
 }
 
@@ -3915,11 +4146,19 @@ impl Render for Reader {
             .id("viewer")
             .key_context("Viewer")
             .track_focus(&self.focus)
+            .relative()
             .size_full()
             .flex()
             .flex_col()
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
+            .on_modifiers_changed(cx.listener(|v, event: &ModifiersChangedEvent, w, cx| {
+                // Releasing Control opens the highlighted tab. Shift coming
+                // up between taps must not: Control is still down.
+                if v.switcher.is_some() && !event.control {
+                    v.commit_switcher(w, cx);
+                }
+            }))
             .on_drop(cx.listener(|v, dragged: &ExternalPaths, w, cx| {
                 v.drop_anywhere(dragged.paths(), w, cx)
             }))
@@ -4003,13 +4242,17 @@ impl Render for Reader {
                 }
             }))
             .on_action(cx.listener(|v, _: &NextTab, w, cx| {
+                v.cancel_switcher(cx);
                 v.tabs.cycle(1);
                 v.after_tab_change(w, cx);
             }))
             .on_action(cx.listener(|v, _: &PrevTab, w, cx| {
+                v.cancel_switcher(cx);
                 v.tabs.cycle(-1);
                 v.after_tab_change(w, cx);
             }))
+            .on_action(cx.listener(|v, _: &CycleTabsForward, _, cx| v.cycle_switcher(1, cx)))
+            .on_action(cx.listener(|v, _: &CycleTabsBack, _, cx| v.cycle_switcher(-1, cx)))
             .on_action(cx.listener(|v, _: &ToggleSplit, w, cx| v.toggle_split(w, cx)))
             .on_action(cx.listener(|v, _: &FocusLeftPane, w, cx| v.focus_pane(false, w, cx)))
             .on_action(cx.listener(|v, _: &FocusRightPane, w, cx| v.focus_pane(true, w, cx)))
@@ -4045,6 +4288,9 @@ impl Render for Reader {
                     )
                     .when(self.picker.is_some(), |d| d.child(self.picker(cx))),
             )
+            .when(self.switcher.is_some(), |d| {
+                d.child(self.switcher_layer(cx))
+            })
     }
 }
 
@@ -4077,7 +4323,10 @@ mod tests {
         cx.update(|cx| {
             gpui_kit::init(cx);
             crate::actions::bind(cx);
-            let (w, v) = gpui_kit::open_window(
+        });
+        // The window opens on a later turn of the test loop.
+        let opening = cx.update(|cx| {
+            gpui_kit::open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(Bounds {
                         origin: Point::default(),
@@ -4088,9 +4337,31 @@ mod tests {
                 cx,
                 |w, cx| cx.new(|cx| Reader::new(None, w, cx)),
             )
-            .unwrap();
-            (w.downcast::<Root>().unwrap(), v)
-        })
+        });
+        cx.run_until_parked();
+        let (w, v) = task_ready(opening).expect("window opens");
+        (w.downcast::<Root>().unwrap(), v)
+    }
+    fn task_ready<T: 'static>(task: gpui_kit::Task<T>) -> T {
+        use std::future::Future as _;
+        let mut task = std::pin::pin!(task);
+        match task
+            .as_mut()
+            .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+        {
+            std::task::Poll::Ready(value) => value,
+            std::task::Poll::Pending => panic!("open_window did not finish"),
+        }
+    }
+    fn release_control(w: &mut Window, cx: &mut App) {
+        w.dispatch_event(
+            ModifiersChangedEvent {
+                modifiers: Modifiers::none(),
+                capslock: Capslock::default(),
+            }
+            .to_platform_input(),
+            cx,
+        );
     }
     fn interact(
         w: WindowHandle<Root>,
@@ -4507,8 +4778,102 @@ mod tests {
         interact(w, cx, |w, cx| w.press("cmd-shift-t", cx));
         assert_eq!(view.read_with(cx, |v, _| v.tabs.len()), 2);
         assert_eq!(pane(&view, cx, |p| p.path.clone()), Some(b));
-        interact(w, cx, |w, cx| w.press("ctrl-tab", cx));
+        // ⌃Tab highlights the previous tab and opens it when Control is released.
+        interact(w, cx, |w, cx| {
+            w.press("ctrl-tab", cx);
+            release_control(w, cx);
+        });
         assert_eq!(view.read_with(cx, |v, _| v.tabs.active), 0);
+    }
+
+    #[gpui_kit::test]
+    fn ctrl_tab_keeps_the_document_until_control_is_released(cx: &mut TestAppContext) {
+        let tmp = folder(&[("A.md", "# A"), ("B.md", "# B"), ("C.md", "# C")]);
+        let (w, view) = open(cx);
+        with_reader(w, &view, cx, |v, w, cx| {
+            v.open_in(tmp.path().join("A.md"), Target::Focused, w, cx);
+            v.open_in(tmp.path().join("B.md"), Target::NewTab, w, cx);
+            v.open_in(tmp.path().join("C.md"), Target::NewTab, w, cx);
+        });
+        assert_eq!(pane(&view, cx, |p| p.title()), "C.md");
+
+        interact(w, cx, |w, cx| w.press("ctrl-tab", cx));
+        assert_eq!(pane(&view, cx, |p| p.title()), "C.md");
+        assert_eq!(
+            view.read_with(cx, |v, _| v.switcher.as_ref().map(|s| s.selected())),
+            Some(1),
+            "the first Tab highlights the previous file"
+        );
+
+        interact(w, cx, |w, cx| w.press("ctrl-tab", cx));
+        interact(w, cx, |w, cx| w.press("ctrl-shift-tab", cx));
+        assert_eq!(pane(&view, cx, |p| p.title()), "C.md");
+        interact(w, cx, release_control);
+        assert!(view.read_with(cx, |v, _| v.switcher.is_none()));
+        assert_eq!(pane(&view, cx, |p| p.title()), "B.md");
+
+        interact(w, cx, |w, cx| w.press("ctrl-tab", cx));
+        interact(w, cx, |w, cx| w.press("escape", cx));
+        assert!(view.read_with(cx, |v, _| v.switcher.is_none()));
+        assert_eq!(pane(&view, cx, |p| p.title()), "B.md", "escape stays put");
+    }
+
+    #[gpui_kit::test]
+    fn a_long_document_scrolls_past_the_first_screen(cx: &mut TestAppContext) {
+        let mut body = String::from("# Work list\n\n");
+        for i in 0..120 {
+            body.push_str(&format!(
+                "## Section {i}\n\nParagraph {i} of a long document, with **emphasis** and a [link](https://example.com/{i}).\n\n"
+            ));
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("long.md");
+        std::fs::write(&path, body).unwrap();
+        let (w, view) = open(cx);
+        with_reader(w, &view, cx, |v, w, cx| {
+            v.open_in(path, Target::Focused, w, cx)
+        });
+        cx.run_until_parked();
+        interact(w, cx, |w, cx| {
+            w.render_frame(cx);
+        });
+        let (count, before) = view.read_with(cx, |v, cx| {
+            let list = v.focused_pane().read(cx).text.read(cx).list_state().clone();
+            // The list reports its offset as a negative y, the same way the
+            // reader turns it into "how far the page has moved".
+            (
+                list.item_count(),
+                -f32::from(list.scroll_px_offset_for_scrollbar().y),
+            )
+        });
+        assert!(
+            count > 40,
+            "a long document is one block per section, not one giant block ({count})"
+        );
+        with_reader(w, &view, cx, |v, _, cx| {
+            v.focused_pane().update(cx, |pane, cx| {
+                pane.text.read(cx).list_state().scroll_by(px(6000.));
+                pane.text.update(cx, |_, cx| cx.notify());
+            });
+        });
+        interact(w, cx, |w, cx| {
+            w.render_frame(cx);
+        });
+        let after = view.read_with(cx, |v, cx| {
+            -f32::from(
+                v.focused_pane()
+                    .read(cx)
+                    .text
+                    .read(cx)
+                    .list_state()
+                    .scroll_px_offset_for_scrollbar()
+                    .y,
+            )
+        });
+        assert!(
+            after > before + 1_000.,
+            "scrolling moves through the document ({before} -> {after})"
+        );
     }
 
     #[gpui_kit::test]
